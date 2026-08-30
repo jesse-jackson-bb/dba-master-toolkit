@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from src.backup_engine import BackupEngine
+from src.lock_detector import LockDetector, LockWaitingSession
 from src.pool_router import DatabaseNode, ReplicaRouter
 from src.slow_query_analyzer import QueryTelemetry, SlowQueryAnalyzer
 from src.vacuum_optimizer import TableBloatMetrics, VacuumOptimizer
@@ -105,3 +106,34 @@ def test_vacuum_optimizer_bloat_detection() -> None:
     assert actions[0]["priority"] == "HIGH"
     assert "VACUUM (ANALYZE, VERBOSE, INDEX_CLEANUP ON)" in actions[0]["recommended_vacuum_sql"]
     assert "REINDEX TABLE CONCURRENTLY" in actions[0]["recommended_reindex_sql"]
+
+
+def test_lock_detector_contention_and_termination() -> None:
+    detector = LockDetector(alert_threshold_seconds=3.0)
+    sessions = [
+        LockWaitingSession(
+            blocked_pid=1234,
+            blocking_pid=5678,
+            blocked_query="UPDATE users SET role = 'admin' WHERE id = 'u1';",
+            blocking_query="ALTER TABLE users ADD COLUMN phone_v2 VARCHAR(32);",
+            lock_mode="AccessExclusiveLock",
+            wait_duration_seconds=8.5,
+            table_name="public.users",
+        ),
+        LockWaitingSession(
+            blocked_pid=2222,
+            blocking_pid=3333,
+            blocked_query="SELECT * FROM tenants WHERE id = 't1';",
+            blocking_query="SELECT * FROM tenants FOR UPDATE;",
+            lock_mode="RowShareLock",
+            wait_duration_seconds=0.5,  # Non-blocking transient lock
+            table_name="public.tenants",
+        ),
+    ]
+
+    alerts = detector.evaluate_lock_contention(sessions)
+    assert len(alerts) == 1
+    assert alerts[0]["blocked_pid"] == 1234
+    assert alerts[0]["blocking_pid"] == 5678
+    assert alerts[0]["severity"] == "CRITICAL"
+    assert "SELECT pg_terminate_backend(5678);" in alerts[0]["recommended_action"]
