@@ -6,6 +6,7 @@ from src.backup_engine import BackupEngine
 from src.capacity_forecaster import CapacityPlanner, TablespaceMetrics
 from src.lock_detector import LockDetector, LockWaitingSession
 from src.pool_router import DatabaseNode, ReplicaRouter
+from src.schema_drift_detector import ColumnDefinition, SchemaDriftDetector, TableContract
 from src.slow_query_analyzer import QueryTelemetry, SlowQueryAnalyzer
 from src.vacuum_optimizer import TableBloatMetrics, VacuumOptimizer
 
@@ -163,3 +164,36 @@ def test_capacity_planner_forecasting() -> None:
     assert assessments[0]["severity"] == "CRITICAL"
     assert assessments[0]["days_to_exhaustion"] == 5.0
     assert "URGENT" in assessments[0]["recommended_action"]
+
+
+def test_schema_drift_detector() -> None:
+    baseline = {
+        "tenants": TableContract(
+            table_name="tenants",
+            columns={
+                "id": ColumnDefinition("id", "UUID", False),
+                "tenant_code": ColumnDefinition("tenant_code", "VARCHAR(64)", False),
+                "plan_tier": ColumnDefinition("plan_tier", "VARCHAR(32)", False),
+            },
+            indexes={"idx_tenants_active"},
+        )
+    }
+    detector = SchemaDriftDetector(baseline=baseline)
+
+    # Simulated live schema with a missing column (plan_tier) and missing index
+    live_schema = {
+        "tenants": TableContract(
+            table_name="tenants",
+            columns={
+                "id": ColumnDefinition("id", "UUID", False),
+                "tenant_code": ColumnDefinition("tenant_code", "VARCHAR(64)", False),
+            },
+            indexes=set(),  # missing idx_tenants_active
+        )
+    }
+
+    drift_results = detector.audit_live_schema(live_schema)
+    assert len(drift_results) == 2
+    types = [d["drift_type"] for d in drift_results]
+    assert "MISSING_COLUMN" in types
+    assert "MISSING_INDEX" in types
