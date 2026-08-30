@@ -1,0 +1,79 @@
+from __future__ import annotations
+
+import pytest
+
+from src.backup_engine import BackupEngine
+from src.pool_router import DatabaseNode, ReplicaRouter
+from src.slow_query_analyzer import QueryTelemetry, SlowQueryAnalyzer
+
+
+def test_replica_router_write_routing() -> None:
+    primary = DatabaseNode("primary", "10.0.0.1", 5432, is_primary=True, replication_lag_ms=0.0, is_healthy=True)
+    replica = DatabaseNode("ro_1", "10.0.0.2", 5432, is_primary=False, replication_lag_ms=10.0, is_healthy=True)
+    router = ReplicaRouter(primary=primary, replicas=[replica])
+
+    # Writes must always route to primary
+    assert router.route_query("INSERT INTO users (email) VALUES ('test@corp.com');") == primary
+    assert router.route_query("UPDATE tenants SET is_active = true WHERE id = 1;") == primary
+    assert router.route_query("DELETE FROM audit_events WHERE created_at < NOW();") == primary
+
+
+def test_replica_router_read_routing_and_lag_fallback() -> None:
+    primary = DatabaseNode("primary", "10.0.0.1", 5432, is_primary=True, replication_lag_ms=0.0, is_healthy=True)
+    lagging_replica = DatabaseNode("ro_lag", "10.0.0.3", 5432, is_primary=False, replication_lag_ms=5000.0, is_healthy=True)
+    
+    # When replica exceeds allowed lag, route reads to primary safely
+    router = ReplicaRouter(primary=primary, replicas=[lagging_replica], max_allowed_lag_ms=1000.0)
+    assert router.route_query("SELECT count(*) FROM users;") == primary
+
+
+def test_backup_engine_checksum_and_pruning() -> None:
+    engine = BackupEngine(retention_days=7)
+    sample_data = b"PostgreSQL_WAL_Snapshot_Payload_Mock_Data_2026"
+    checksum = engine.compute_payload_checksum(sample_data)
+    assert len(checksum) == 64
+
+    manifest = engine.generate_snapshot_manifest("prod_db", 1024000, checksum, "0/1500000", "0/1600000")
+    assert manifest.database_name == "prod_db"
+
+    # Test retention pruning
+    current_time = 1000000000.0
+    old_manifest = engine.generate_snapshot_manifest("old_db", 100, "abc", "0/1", "0/2")
+    old_manifest.created_at_epoch = current_time - (10 * 86400)  # 10 days old
+
+    retained, expired = engine.prune_expired_snapshots([manifest, old_manifest], current_time=current_time)
+    assert len(retained) == 1
+    assert len(expired) == 1
+    assert expired[0].snapshot_id == old_manifest.snapshot_id
+
+
+def test_slow_query_analyzer_and_index_advisor() -> None:
+    analyzer = SlowQueryAnalyzer(slow_threshold_ms=250.0, min_calls=5)
+    metrics = [
+        QueryTelemetry(
+            query_id="q_slow_1",
+            query_text="SELECT * FROM audit_events WHERE tenant_id = 't1' AND action_type = 'LOGIN';",
+            calls=20,
+            total_exec_time_ms=8000.0,
+            mean_exec_time_ms=400.0,
+            rows_scanned=50000,
+            shared_blks_hit=100,
+            shared_blks_read=900,
+        ),
+        QueryTelemetry(
+            query_id="q_fast_2",
+            query_text="SELECT id FROM users WHERE id = 'u1';",
+            calls=100,
+            total_exec_time_ms=200.0,
+            mean_exec_time_ms=2.0,
+            rows_scanned=100,
+            shared_blks_hit=1000,
+            shared_blks_read=0,
+        ),
+    ]
+
+    anomalies = analyzer.identify_slow_queries(metrics)
+    assert len(anomalies) == 1
+    assert anomalies[0]["query_id"] == "q_slow_1"
+    assert anomalies[0]["severity"] == "WARNING"
+    assert "idx_audit_events_tenant_id_action_type" in anomalies[0]["recommendation"]
