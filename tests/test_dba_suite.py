@@ -4,6 +4,7 @@ import pytest
 
 from src.backup_engine import BackupEngine
 from src.capacity_forecaster import CapacityPlanner, TablespaceMetrics
+from src.failover_sentinel import FailoverSentinel, StandbyCandidate
 from src.lock_detector import LockDetector, LockWaitingSession
 from src.pool_router import DatabaseNode, ReplicaRouter
 from src.schema_drift_detector import ColumnDefinition, SchemaDriftDetector, TableContract
@@ -197,3 +198,27 @@ def test_schema_drift_detector() -> None:
     types = [d["drift_type"] for d in drift_results]
     assert "MISSING_COLUMN" in types
     assert "MISSING_INDEX" in types
+
+
+def test_failover_sentinel_promotion_election() -> None:
+    sentinel = FailoverSentinel(failure_threshold_count=3, max_failover_lag_bytes=1048576)
+
+    # Test failure quorum threshold (3 consecutive missed heartbeats)
+    assert sentinel.record_heartbeat(primary_is_alive=False) is False
+    assert sentinel.record_heartbeat(primary_is_alive=False) is False
+    assert sentinel.record_heartbeat(primary_is_alive=False) is True  # 3rd failure -> triggers failover
+
+    # Test candidate promotion election
+    candidates = [
+        StandbyCandidate("ro_async_lagging", "10.0.1.10", 5432, replication_lag_bytes=5242880, is_sync_replica=False, is_responsive=True),  # Lag too high (5MB > 1MB)
+        StandbyCandidate("ro_sync_candidate", "10.0.1.11", 5432, replication_lag_bytes=1024, is_sync_replica=True, is_responsive=True),      # Sync replica with minimal lag
+        StandbyCandidate("ro_async_near_sync", "10.0.1.12", 5432, replication_lag_bytes=512, is_sync_replica=False, is_responsive=True),     # Async replica
+    ]
+
+    promoted = sentinel.elect_promotion_candidate(candidates)
+    assert promoted.node_name == "ro_sync_candidate"
+    assert promoted.is_sync_replica is True
+
+    plan = sentinel.generate_failover_plan("10.0.1.5", promoted)
+    assert "pg_promote" in plan["promotion_sql"]
+    assert "iptables" in plan["fence_failed_primary_command"]
