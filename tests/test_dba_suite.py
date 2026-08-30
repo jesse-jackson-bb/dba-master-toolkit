@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from src.backup_engine import BackupEngine
+from src.capacity_forecaster import CapacityPlanner, TablespaceMetrics
 from src.lock_detector import LockDetector, LockWaitingSession
 from src.pool_router import DatabaseNode, ReplicaRouter
 from src.slow_query_analyzer import QueryTelemetry, SlowQueryAnalyzer
@@ -137,3 +138,28 @@ def test_lock_detector_contention_and_termination() -> None:
     assert alerts[0]["blocking_pid"] == 5678
     assert alerts[0]["severity"] == "CRITICAL"
     assert "SELECT pg_terminate_backend(5678);" in alerts[0]["recommended_action"]
+
+
+def test_capacity_planner_forecasting() -> None:
+    planner = CapacityPlanner(warning_days_threshold=30.0, critical_days_threshold=7.0)
+    tablespaces = [
+        TablespaceMetrics(
+            tablespace_name="pg_default_nvme",
+            total_capacity_gb=1000.0,
+            used_capacity_gb=950.0,  # 50 GB free, growing at 10 GB/day -> 5 days to exhaustion (CRITICAL)
+            growth_rate_gb_per_day=10.0,
+        ),
+        TablespaceMetrics(
+            tablespace_name="audit_archive_hdd",
+            total_capacity_gb=5000.0,
+            used_capacity_gb=2000.0,  # 3000 GB free, growing at 5 GB/day -> 600 days (HEALTHY)
+            growth_rate_gb_per_day=5.0,
+        ),
+    ]
+
+    assessments = planner.evaluate_tablespaces(tablespaces)
+    assert len(assessments) == 1
+    assert assessments[0]["tablespace"] == "pg_default_nvme"
+    assert assessments[0]["severity"] == "CRITICAL"
+    assert assessments[0]["days_to_exhaustion"] == 5.0
+    assert "URGENT" in assessments[0]["recommended_action"]
