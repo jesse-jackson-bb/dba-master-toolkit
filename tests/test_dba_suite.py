@@ -5,6 +5,7 @@ import pytest
 from src.backup_engine import BackupEngine
 from src.pool_router import DatabaseNode, ReplicaRouter
 from src.slow_query_analyzer import QueryTelemetry, SlowQueryAnalyzer
+from src.vacuum_optimizer import TableBloatMetrics, VacuumOptimizer
 
 
 def test_replica_router_write_routing() -> None:
@@ -77,3 +78,30 @@ def test_slow_query_analyzer_and_index_advisor() -> None:
     assert anomalies[0]["query_id"] == "q_slow_1"
     assert anomalies[0]["severity"] == "WARNING"
     assert "idx_audit_events_tenant_id_action_type" in anomalies[0]["recommendation"]
+
+
+def test_vacuum_optimizer_bloat_detection() -> None:
+    optimizer = VacuumOptimizer(bloat_threshold_ratio=0.15, min_dead_tuples=1000)
+    tables = [
+        TableBloatMetrics(
+            schema_name="public",
+            table_name="audit_events_2026_q1",
+            live_tuples=10000,
+            dead_tuples=5000,  # 33.3% dead ratio -> High priority
+            total_bytes=52428800,
+        ),
+        TableBloatMetrics(
+            schema_name="public",
+            table_name="tenants",
+            live_tuples=1000,
+            dead_tuples=10,  # < 1% dead ratio -> Healthy
+            total_bytes=65536,
+        ),
+    ]
+
+    actions = optimizer.evaluate_tables(tables)
+    assert len(actions) == 1
+    assert actions[0]["table"] == "public.audit_events_2026_q1"
+    assert actions[0]["priority"] == "HIGH"
+    assert "VACUUM (ANALYZE, VERBOSE, INDEX_CLEANUP ON)" in actions[0]["recommended_vacuum_sql"]
+    assert "REINDEX TABLE CONCURRENTLY" in actions[0]["recommended_reindex_sql"]
